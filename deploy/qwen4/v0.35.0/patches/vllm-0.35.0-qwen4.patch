@@ -1,0 +1,747 @@
+diff --git a/vllm/entrypoints/anthropic/api_router.py b/vllm/entrypoints/anthropic/api_router.py
+index 5d00ab3..c274bf6 100644
+--- a/vllm/entrypoints/anthropic/api_router.py
++++ b/vllm/entrypoints/anthropic/api_router.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+ 
++from datetime import datetime, timezone
+ from http import HTTPStatus
+ 
+ from fastapi import APIRouter, Depends, FastAPI, Request
+@@ -49,6 +50,37 @@ def translate_error_response(response: ErrorResponse) -> JSONResponse:
+     )
+ 
+ 
++@router.get("/anthropic/v1/models")
++async def list_models(raw_request: Request):
++    handler = getattr(raw_request.app.state, "openai_serving_models", None)
++    if handler is None:
++        error = create_error_response(
++            NotImplementedError("The model list endpoint is not available")
++        )
++        return translate_error_response(error)
++
++    models = await handler.show_available_models()
++    data = [
++        {
++            "type": "model",
++            "id": model.id,
++            "display_name": model.id,
++            "created_at": datetime.fromtimestamp(
++                model.created, tz=timezone.utc
++            ).strftime("%Y-%m-%dT%H:%M:%SZ"),
++        }
++        for model in models.data
++    ]
++    return JSONResponse(
++        content={
++            "data": data,
++            "has_more": False,
++            "first_id": data[0]["id"] if data else None,
++            "last_id": data[-1]["id"] if data else None,
++        }
++    )
++
++
+ @router.post(
+     "/v1/messages",
+     dependencies=[Depends(validate_json_request)],
+diff --git a/vllm/entrypoints/generate/base/protocol.py b/vllm/entrypoints/generate/base/protocol.py
+index e6f30d2..c6455c7 100644
+--- a/vllm/entrypoints/generate/base/protocol.py
++++ b/vllm/entrypoints/generate/base/protocol.py
+@@ -380,4 +380,6 @@ class DeltaMessage(OpenAIBaseModel):
+         data = handler(self)
+         if len(data.get("tool_calls", [])) == 0:
+             data.pop("tool_calls", None)
++        if data.get("reasoning") is not None:
++            data.setdefault("reasoning_content", data["reasoning"])
+         return data
+diff --git a/vllm/entrypoints/openai/chat_completion/protocol.py b/vllm/entrypoints/openai/chat_completion/protocol.py
+index fcd0201..9d1710a 100644
+--- a/vllm/entrypoints/openai/chat_completion/protocol.py
++++ b/vllm/entrypoints/openai/chat_completion/protocol.py
+@@ -117,6 +117,8 @@ class ChatMessage(OpenAIBaseModel):
+         data = handler(self)
+         if len(data.get("tool_calls", [])) == 0:
+             data.pop("tool_calls", None)
++        if data.get("reasoning") is not None:
++            data.setdefault("reasoning_content", data["reasoning"])
+         return data
+ 
+ 
+diff --git a/vllm/entrypoints/serve/exception_handling/handlers/validation.py b/vllm/entrypoints/serve/exception_handling/handlers/validation.py
+index 7cdcb39..5bf7cf4 100644
+--- a/vllm/entrypoints/serve/exception_handling/handlers/validation.py
++++ b/vllm/entrypoints/serve/exception_handling/handlers/validation.py
+@@ -183,10 +183,28 @@ async def validation_exception_handler(req: Request, exc: RequestValidationError
+         message = message.rstrip()
+     else:
+         message = "Validation error"
++    message = sanitize_message(message)
++
++    if req.url.path.startswith(("/v1/messages", "/anthropic/")):
++        from vllm.entrypoints.anthropic.protocol import (
++            AnthropicError,
++            AnthropicErrorResponse,
++            translate_error_type,
++        )
++
++        anthropic_err = AnthropicErrorResponse(
++            error=AnthropicError(
++                type=translate_error_type(HTTPStatus.BAD_REQUEST),
++                message=message,
++            )
++        )
++        return JSONResponse(
++            anthropic_err.model_dump(), status_code=HTTPStatus.BAD_REQUEST
++        )
+ 
+     err = ErrorResponse(
+         error=ErrorInfo(
+-            message=sanitize_message(message),
++            message=message,
+             type=HTTPStatus.BAD_REQUEST.phrase,
+             code=HTTPStatus.BAD_REQUEST,
+             param=param,
+diff --git a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+index ece19ce..949fa70 100644
+--- a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
++++ b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+@@ -61,6 +61,10 @@ from vllm.model_executor.layers.mamba.ops.gdn_prefill_conv import (
+     gdn_prefill_conv,
+     gdn_prefill_conv_supported,
+ )
++from vllm.model_executor.layers.mamba.ops.gdn_maca_prefill_conv import (
++    gdn_maca_prefill_conv,
++    gdn_maca_prefill_conv_supported,
++)
+ from vllm.model_executor.layers.mamba.ops.hip_gdn_chunk import (
+     chunk_gdn_hip_fwd,
+     is_hip_gdn_available,
+@@ -2075,6 +2079,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+         # 1.2: Process the remaining part
+         conv_input_non_spec = mixed_qkv_non_spec
+         prefill_post_conv = None
++        maca_fused_decode_qkv = None
+         if (
+             attn_metadata.num_prefills > 0
+             and attn_metadata.num_decodes == 0
+@@ -2107,6 +2112,69 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+                 output_g_exp=self.gdn_prefill_backend == "flashinfer",
+                 beta_scale=self.beta_scale,
+             )
++        elif (
++            attn_metadata.num_prefills > 0
++            and spec_sequence_masks is None
++            and not self.use_replayssm
++            and self.gdn_prefill_backend != "flashinfer"
++            and self.conv1d.bias is None
++            and self.activation in ("silu", "swish")
++            and os.environ.get("VLLM_METAX_GDN_FUSED_PREFILL_CONV", "0") == "1"
++            and gdn_maca_prefill_conv_supported(
++                mixed_qkv_non_spec,
++                conv_weights,
++                conv_state,
++                query_start_loc=non_spec_query_start_loc,
++                cache_indices=non_spec_state_indices_tensor,
++                has_initial_state=has_initial_state,
++                metadata=attn_metadata,
++                head_k_dim=self.head_k_dim,
++                head_v_dim=self.head_v_dim,
++            )
++        ):
++            # MACA non-spec prefill (pure or decode+prefill mixed): fused
++            # causal conv1d + post-conv prep over all non-spec tokens.
++            assert mixed_qkv_non_spec is not None
++            num_decode_tokens_norm = (
++                attn_metadata.num_decode_tokens
++                if attn_metadata.num_decodes > 0
++                else 0
++            )
++            fused_non_spec = gdn_maca_prefill_conv(
++                mixed_qkv_non_spec,
++                conv_weights,
++                conv_state,
++                query_start_loc=non_spec_query_start_loc,
++                cache_indices=non_spec_state_indices_tensor,
++                has_initial_state=has_initial_state,
++                a=a,
++                b=b,
++                A_log=self.A_log,
++                dt_bias=self.dt_bias,
++                num_k_heads=self.num_k_heads // self.tp_size,
++                head_dim=self.head_k_dim,
++                output_g_exp=self.gdn_prefill_backend == "flashinfer",
++                beta_scale=self.beta_scale,
++                metadata=attn_metadata,
++                norm_start_token=num_decode_tokens_norm,
++            )
++            if attn_metadata.num_decodes > 0:
++                q_all, k_all, v_all, g_all, beta_all = fused_non_spec
++                nd = attn_metadata.num_decode_tokens
++                maca_fused_decode_qkv = (
++                    q_all[:nd].view(1, nd, -1, self.head_k_dim),
++                    k_all[:nd].view(1, nd, -1, self.head_k_dim),
++                    v_all[:nd].view(1, nd, -1, self.head_v_dim),
++                )
++                prefill_post_conv = (
++                    q_all[nd:],
++                    k_all[nd:],
++                    v_all[nd:],
++                    g_all[nd:],
++                    beta_all[nd:],
++                )
++            else:
++                prefill_post_conv = fused_non_spec
+         elif attn_metadata.num_prefills > 0:
+             assert mixed_qkv_non_spec is not None
+             mixed_qkv_non_spec_T = mixed_qkv_non_spec.transpose(0, 1)
+@@ -2251,9 +2319,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+                 )
+                 core_attn_out_decode = out_decode.transpose(0, 1)
+             else:
+-                query_decode, key_decode, value_decode = self.rearrange_mixed_qkv(
+-                    mixed_qkv_non_spec[:num_decode_tokens]  # type: ignore[index]
+-                )
++                if maca_fused_decode_qkv is not None:
++                    query_decode, key_decode, value_decode = maca_fused_decode_qkv
++                else:
++                    query_decode, key_decode, value_decode = self.rearrange_mixed_qkv(
++                        mixed_qkv_non_spec[:num_decode_tokens]  # type: ignore[index]
++                    )
+                 core_attn_out_decode, _ = fused_sigmoid_gating_delta_rule_update(
+                     A_log=self.A_log,
+                     a=a[:num_decode_tokens],
+@@ -2325,6 +2396,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+                 initial_state = gather_initial_states(
+                     ssm_state, prefill_state_indices, prefill_has_initial_state
+                 )
++                prefill_out = None
++                if spec_sequence_masks is None:
++                    prefill_out = core_attn_out[
++                        num_decode_tokens:num_actual_tokens
++                    ].unsqueeze(0)
+                 (
+                     core_attn_out_non_spec,
+                     last_recurrent_state,
+@@ -2341,7 +2417,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+                     chunk_offsets=attn_metadata.chunk_offsets,
+                     use_qk_l2norm_in_kernel=False,
+                     aiter_prefill_metadata=attn_metadata.aiter_prefill_metadata,
++                    core_attn_out=prefill_out,
+                 )
++                prefill_in_place = prefill_out is not None
+             # Init cache
+             scatter_states(ssm_state, last_recurrent_state, prefill_state_indices)
+             if self.use_replayssm and self._plans_replayssm_decode:
+diff --git a/vllm/model_executor/layers/mamba/ops/gdn_maca_prefill_conv.py b/vllm/model_executor/layers/mamba/ops/gdn_maca_prefill_conv.py
+new file mode 100644
+index 0000000..bde7900
+--- /dev/null
++++ b/vllm/model_executor/layers/mamba/ops/gdn_maca_prefill_conv.py
+@@ -0,0 +1,471 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Fused GDN prefill causal conv1d + post-conv prep for MetaX (MACA).
++
++Replaces the two-kernel chain on pure-prefill batches:
++    causal_conv1d_fn (conv+SiLU) -> fused_post_conv_prep (split+L2norm+gating)
++with one Triton kernel that keeps the conv output in registers, applies the
++BF16 rounding boundary of the baseline conv output, then writes q/k/v/g/beta
++and updates conv_states in place.
++
++Mathematical layout matches `mamba/ops/gdn_prefill_conv.py` (CUDA), but the
++implementation is a portable Triton kernel (2D tile, BLOCK_M=8 tokens per
++chunk, one 128-dim head per program) tuned for MACA with num_warps=1.
++"""
++
++from __future__ import annotations
++
++import os
++
++import torch
++
++from vllm.platforms import current_platform
++from vllm.triton_utils import tl, triton
++from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
++
++_CHUNK_TOKENS = 8
++_HEAD_DIM = 128
++_SUBCHUNK_THRESHOLD_TOKENS = 6144
++_LOGGED_ACTIVE = False
++
++
++@triton.jit
++def _gdn_maca_fused_prefill_conv_kernel(
++    x_ptr,  # [L, D] conv input (mixed_qkv), bf16
++    w_ptr,  # [D, 4] conv weights, bf16
++    conv_states_ptr,  # [cache, D, 3] bf16
++    cache_indices_ptr,  # [num_seqs]
++    has_initial_state_ptr,  # [num_seqs]
++    query_start_loc_ptr,  # [num_seqs + 1]
++    batch_ptr,  # [num_chunks]
++    token_chunk_offset_ptr,  # [num_chunks]
++    a_ptr,  # [L, HV]
++    b_ptr,  # [L, HV]
++    A_log_ptr,  # [HV] fp32
++    dt_bias_ptr,  # [HV] bf16/fp32
++    q_ptr,  # [L, H, K] bf16
++    k_ptr,  # [L, H, K] bf16
++    v_ptr,  # [L, HV, V] bf16
++    g_ptr,  # [L, HV] fp32
++    beta_ptr,  # [L, HV] fp32
++    # strides
++    stride_x_tok: tl.int64,
++    stride_x_dim,
++    stride_w_dim,
++    stride_w_width,
++    stride_istate_seq: tl.int64,
++    stride_istate_dim,
++    stride_istate_tok,
++    stride_cache_indices,
++    stride_a_tok: tl.int64,
++    stride_b_tok: tl.int64,
++    stride_q_tok: tl.int64,
++    stride_k_tok: tl.int64,
++    stride_v_tok: tl.int64,
++    # Tokens with global index < norm_start_token keep raw conv output for
++    # q/k (decode prefix normalizes in-kernel downstream); tokens after it
++    # are L2-normalized here (prefill tail).
++    norm_start_token: tl.int64,
++    # dims
++    pad_slot_id: tl.constexpr,
++    null_block_id: tl.constexpr,
++    H: tl.constexpr,
++    HV: tl.constexpr,
++    K: tl.constexpr,
++    V: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++    SUB_M: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++    APPLY_L2NORM: tl.constexpr,
++    L2NORM_EPS: tl.constexpr,
++    OUTPUT_G_EXP: tl.constexpr,
++    BETA_SCALE: tl.constexpr,
++    SOFTPLUS_THRESHOLD: tl.constexpr,
++    HAS_NULL_BLOCK: tl.constexpr,
++):
++    chunk_id = tl.program_id(0)
++    head_prog = tl.program_id(1)
++    sub = tl.program_id(2).to(tl.int64)
++
++    idx_seq = tl.load(batch_ptr + chunk_id).to(tl.int64)
++    if idx_seq == pad_slot_id:
++        return
++    chunk_offset = tl.load(token_chunk_offset_ptr + chunk_id).to(tl.int64)
++
++    seq_start = tl.load(query_start_loc_ptr + idx_seq).to(tl.int64)
++    seq_end = tl.load(query_start_loc_ptr + idx_seq + 1).to(tl.int64)
++    seqlen = seq_end - seq_start
++
++    chunk_token_offset = BLOCK_M * chunk_offset
++    sub_offset = sub * SUB_M
++    segment_len = min(SUB_M, seqlen - chunk_token_offset - sub_offset)
++    if segment_len <= 0:
++        return
++
++    cache_idx = tl.load(
++        cache_indices_ptr + idx_seq * stride_cache_indices
++    ).to(tl.int64)
++    if HAS_NULL_BLOCK:
++        if cache_idx == null_block_id:
++            return
++
++    token_offset = chunk_token_offset + sub_offset
++    offs_t = tl.arange(0, SUB_M)
++    offs_k = tl.arange(0, BLOCK_K)
++    feat = head_prog * BLOCK_K + offs_k
++    feat_mask = offs_k < K
++    mask_t = offs_t < segment_len
++
++    w_base = w_ptr + feat * stride_w_dim
++    w0 = tl.load(w_base + 0 * stride_w_width)
++    w1 = tl.load(w_base + 1 * stride_w_width)
++    w2 = tl.load(w_base + 2 * stride_w_width)
++    w3 = tl.load(w_base + 3 * stride_w_width)
++
++    zero_bf16 = tl.zeros((BLOCK_K,), dtype=x_ptr.dtype.element_ty)
++    state_base = (
++        conv_states_ptr
++        + cache_idx * stride_istate_seq
++        + feat * stride_istate_dim
++    )
++
++    load_init_state = False
++    col0 = zero_bf16
++    col1 = zero_bf16
++    col2 = zero_bf16
++    if chunk_offset == 0 and sub == 0:
++        load_init_state = tl.load(has_initial_state_ptr + idx_seq).to(tl.int1)
++        if load_init_state:
++            col0 = tl.load(state_base + 0 * stride_istate_tok)
++            col1 = tl.load(state_base + 1 * stride_istate_tok)
++            col2 = tl.load(state_base + 2 * stride_istate_tok)
++
++        # conv_state <- last 3 raw x tokens (shift old state when seqlen < 3).
++        s_offs = tl.arange(0, 4)
++        src_idx = seqlen - 3 + s_offs
++        s_mask = s_offs < 3
++        src_valid = s_mask & (src_idx >= 0)
++        x_ptrs = (
++            x_ptr
++            + (seq_start + src_idx)[:, None] * stride_x_tok
++            + feat[None, :] * stride_x_dim
++        )
++        vals_from_x = tl.load(
++            x_ptrs,
++            mask=src_valid[:, None] & feat_mask[None, :],
++            other=0.0,
++        ).to(x_ptr.dtype.element_ty)
++        if load_init_state:
++            old_idx = seqlen + s_offs
++            old_ptrs = (
++                conv_states_ptr
++                + cache_idx * stride_istate_seq
++                + feat[None, :] * stride_istate_dim
++                + old_idx[:, None] * stride_istate_tok
++            )
++            old_valid = s_mask & (src_idx < 0)
++            vals_from_state = tl.load(
++                old_ptrs,
++                mask=old_valid[:, None] & feat_mask[None, :],
++                other=0.0,
++            ).to(x_ptr.dtype.element_ty)
++            new_state = tl.where(
++                src_valid[:, None], vals_from_x, vals_from_state
++            )
++        else:
++            new_state = vals_from_x
++        state_target = (
++            conv_states_ptr
++            + cache_idx * stride_istate_seq
++            + feat[None, :] * stride_istate_dim
++            + s_offs[:, None] * stride_istate_tok
++        )
++        tl.debug_barrier()
++        tl.store(
++            state_target,
++            new_state,
++            mask=s_mask[:, None] & feat_mask[None, :],
++        )
++
++    # Four shifted [BLOCK_M, BLOCK_K] conv taps, accumulated one at a time to
++    # keep only one tap tile live alongside acc (avoids register spilling).
++    row_pos = token_offset + offs_t
++    base_tile_ptr = (
++        x_ptr
++        + (seq_start + row_pos)[:, None] * stride_x_tok
++        + feat[None, :] * stride_x_dim
++    )
++    tile_mask_2d = mask_t[:, None] & feat_mask[None, :]
++    acc = tl.zeros((SUB_M, BLOCK_K), dtype=tl.float32)
++
++    pos0 = row_pos - 3
++    tap = tl.load(
++        base_tile_ptr - 3 * stride_x_tok,
++        mask=tile_mask_2d & (pos0 >= 0)[:, None],
++        other=0.0,
++    )
++    if chunk_offset == 0 and sub == 0:
++        tap = tl.where((pos0 == -3)[:, None], col0[None, :], tap)
++        tap = tl.where((pos0 == -2)[:, None], col1[None, :], tap)
++        tap = tl.where((pos0 == -1)[:, None], col2[None, :], tap)
++    acc += tap * w0[None, :]
++
++    pos1 = row_pos - 2
++    tap = tl.load(
++        base_tile_ptr - 2 * stride_x_tok,
++        mask=tile_mask_2d & (pos1 >= 0)[:, None],
++        other=0.0,
++    )
++    if chunk_offset == 0 and sub == 0:
++        tap = tl.where((pos1 == -2)[:, None], col1[None, :], tap)
++        tap = tl.where((pos1 == -1)[:, None], col2[None, :], tap)
++    acc += tap * w1[None, :]
++
++    pos2 = row_pos - 1
++    tap = tl.load(
++        base_tile_ptr - 1 * stride_x_tok,
++        mask=tile_mask_2d & (pos2 >= 0)[:, None],
++        other=0.0,
++    )
++    if chunk_offset == 0 and sub == 0:
++        tap = tl.where((pos2 == -1)[:, None], col2[None, :], tap)
++    acc += tap * w2[None, :]
++
++    tap = tl.load(base_tile_ptr, mask=tile_mask_2d, other=0.0)
++    acc += tap * w3[None, :]
++
++    conv = acc / (1.0 + tl.exp(-acc))
++    conv_bf16 = conv.to(x_ptr.dtype.element_ty)
++    out_tok = seq_start + token_offset
++
++    if head_prog < 2 * H:
++        conv_f32 = conv_bf16.to(tl.float32)
++        if APPLY_L2NORM:
++            sq = tl.sum(conv_f32 * conv_f32, axis=1)
++            inv = 1.0 / tl.sqrt(sq + L2NORM_EPS)
++            norm_mask = (out_tok + offs_t) >= norm_start_token
++            conv_f32 = tl.where(
++                norm_mask[:, None], conv_f32 * inv[:, None], conv_f32
++            )
++        out_bf16 = conv_f32.to(x_ptr.dtype.element_ty)
++        if head_prog < H:
++            tl.store(
++                q_ptr
++                + (out_tok + offs_t)[:, None] * stride_q_tok
++                + head_prog * K
++                + offs_k[None, :],
++                out_bf16,
++                mask=tile_mask_2d,
++            )
++        else:
++            kh = head_prog - H
++            tl.store(
++                k_ptr
++                + (out_tok + offs_t)[:, None] * stride_k_tok
++                + kh * K
++                + offs_k[None, :],
++                out_bf16,
++                mask=tile_mask_2d,
++            )
++    else:
++        hv = head_prog - 2 * H
++        tl.store(
++            v_ptr
++            + (out_tok + offs_t)[:, None] * stride_v_tok
++            + hv * V
++            + offs_k[None, :],
++            conv_bf16,
++            mask=tile_mask_2d,
++        )
++        A_log_val = tl.load(A_log_ptr + hv).to(tl.float32)
++        dt_bias_val = tl.load(dt_bias_ptr + hv).to(tl.float32)
++        a_vals = tl.load(
++            a_ptr + (out_tok + offs_t) * stride_a_tok + hv,
++            mask=mask_t,
++            other=0.0,
++        ).to(tl.float32)
++        b_vals = tl.load(
++            b_ptr + (out_tok + offs_t) * stride_b_tok + hv,
++            mask=mask_t,
++            other=0.0,
++        ).to(tl.float32)
++        gx = a_vals + dt_bias_val
++        sp = tl.where(
++            gx > 0,
++            gx + tl.log(1.0 + tl.exp(-gx)),
++            tl.log(1.0 + tl.exp(gx)),
++        )
++        sp = tl.where(gx <= SOFTPLUS_THRESHOLD, sp, gx)
++        g_vals = -tl.exp(A_log_val) * sp
++        if OUTPUT_G_EXP:
++            g_vals = tl.exp(g_vals)
++        beta_vals = tl.sigmoid(b_vals)
++        if BETA_SCALE != 1.0:
++            beta_vals *= BETA_SCALE
++        gb_offsets = (out_tok + offs_t) * HV + hv
++        tl.store(g_ptr + gb_offsets, g_vals, mask=mask_t)
++        tl.store(beta_ptr + gb_offsets, beta_vals, mask=mask_t)
++
++
++def gdn_maca_prefill_conv_supported(
++    x: torch.Tensor | None,
++    weight: torch.Tensor,
++    conv_states: torch.Tensor,
++    query_start_loc: torch.Tensor | None,
++    cache_indices: torch.Tensor | None,
++    has_initial_state: torch.Tensor | None,
++    metadata,
++    head_k_dim: int,
++    head_v_dim: int,
++) -> bool:
++    if (
++        not current_platform.is_maca()
++        or x is None
++        or query_start_loc is None
++        or cache_indices is None
++        or has_initial_state is None
++        or metadata is None
++        or getattr(metadata, "nums_dict", None) is None
++        or _CHUNK_TOKENS not in metadata.nums_dict
++    ):
++        return False
++    chunk_meta = metadata.nums_dict[_CHUNK_TOKENS]
++    return (
++        x.is_cuda
++        and x.dim() == 2
++        and x.stride(1) == 1
++        and (x.stride(0) * x.element_size()) % 8 == 0
++        and x.data_ptr() % 8 == 0
++        and x.dtype == torch.bfloat16
++        and weight.dtype == x.dtype
++        and weight.dim() == 2
++        and weight.size(0) == x.size(1)
++        and weight.size(1) == 4
++        and conv_states.dtype == x.dtype
++        and conv_states.dim() == 3
++        and conv_states.size(1) == x.size(1)
++        and conv_states.size(2) >= 3
++        and head_k_dim == _HEAD_DIM
++        and head_v_dim == _HEAD_DIM
++        and query_start_loc.dim() == 1
++        and query_start_loc.dtype in (torch.int32, torch.int64)
++        and cache_indices.dim() == 1
++        and chunk_meta.get("batch_ptr") is not None
++        and chunk_meta.get("token_chunk_offset_ptr") is not None
++    )
++
++
++def gdn_maca_prefill_conv(
++    x: torch.Tensor,
++    weight: torch.Tensor,
++    conv_states: torch.Tensor,
++    query_start_loc: torch.Tensor,
++    cache_indices: torch.Tensor,
++    has_initial_state: torch.Tensor,
++    a: torch.Tensor,
++    b: torch.Tensor,
++    A_log: torch.Tensor,
++    dt_bias: torch.Tensor,
++    num_k_heads: int,
++    head_dim: int,
++    output_g_exp: bool = False,
++    beta_scale: float = 1.0,
++    metadata=None,
++    norm_start_token: int = 0,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    global _LOGGED_ACTIVE
++    num_tokens, dim = x.shape
++    H = int(num_k_heads)
++    HV = int(A_log.shape[0])
++    K = V = int(head_dim)
++    assert K == _HEAD_DIM
++    assert dim == (2 * H + HV) * K, (
++        f"dim={dim} != (2*H+HV)*K = {(2 * H + HV) * K}"
++    )
++
++    device = x.device
++    q = torch.empty(num_tokens, H, K, dtype=x.dtype, device=device)
++    k = torch.empty(num_tokens, H, K, dtype=x.dtype, device=device)
++    v = torch.empty(num_tokens, HV, V, dtype=x.dtype, device=device)
++    g = torch.empty(num_tokens, HV, dtype=torch.float32, device=device)
++    beta = torch.empty(num_tokens, HV, dtype=torch.float32, device=device)
++
++    chunk_meta = metadata.nums_dict[_CHUNK_TOKENS]
++    tot = int(chunk_meta["tot"])
++    if num_tokens == 0 or tot == 0:
++        return q, k, v, g, beta
++
++    num_warps = int(os.environ.get("VLLM_METAX_GDN_FUSED_PREFILL_CONV_WARPS", "1"))
++    num_stages = int(os.environ.get("VLLM_METAX_GDN_FUSED_PREFILL_CONV_STAGES", "1"))
++    sub_m_override = int(
++        os.environ.get("VLLM_METAX_GDN_FUSED_PREFILL_CONV_SUB_M", "0")
++    )
++    if sub_m_override in (4, 8):
++        sub_m = sub_m_override
++    else:
++        sub_m = 4 if num_tokens >= _SUBCHUNK_THRESHOLD_TOKENS else 8
++    subchunks = _CHUNK_TOKENS // sub_m
++    if not _LOGGED_ACTIVE:
++        _LOGGED_ACTIVE = True
++        print(
++            "[gdn_maca_prefill_conv] active "
++            f"num_tokens={num_tokens} dim={dim} H={H} HV={HV} "
++            f"num_warps={num_warps} num_stages={num_stages} "
++            f"sub_m={sub_m} subchunks={subchunks}",
++            flush=True,
++        )
++    grid = (
++        (tot, 2 * H + HV)
++        if subchunks == 1
++        else (tot, 2 * H + HV, subchunks)
++    )
++    _gdn_maca_fused_prefill_conv_kernel[grid](
++        x,
++        weight,
++        conv_states,
++        cache_indices,
++        has_initial_state,
++        query_start_loc,
++        chunk_meta["batch_ptr"],
++        chunk_meta["token_chunk_offset_ptr"],
++        a,
++        b,
++        A_log,
++        dt_bias,
++        q,
++        k,
++        v,
++        g,
++        beta,
++        x.stride(0),
++        x.stride(1),
++        weight.stride(0),
++        weight.stride(1),
++        conv_states.stride(0),
++        conv_states.stride(1),
++        conv_states.stride(2),
++        cache_indices.stride(0),
++        a.stride(0),
++        b.stride(0),
++        q.stride(0),
++        k.stride(0),
++        v.stride(0),
++        int(norm_start_token),
++        pad_slot_id=PAD_SLOT_ID,
++        null_block_id=NULL_BLOCK_ID,
++        H=H,
++        HV=HV,
++        K=K,
++        V=V,
++        BLOCK_M=_CHUNK_TOKENS,
++        SUB_M=sub_m,
++        BLOCK_K=_HEAD_DIM,
++        APPLY_L2NORM=True,
++        L2NORM_EPS=1e-6,
++        OUTPUT_G_EXP=output_g_exp,
++        BETA_SCALE=beta_scale,
++        SOFTPLUS_THRESHOLD=20.0,
++        HAS_NULL_BLOCK=True,
++        num_warps=num_warps,
++        num_stages=num_stages,
++    )
++    return q, k, v, g, beta
+diff --git a/vllm/third_party/flash_linear_attention/ops/fused_recurrent.py b/vllm/third_party/flash_linear_attention/ops/fused_recurrent.py
+index 6c9c234..6b0232b 100644
+--- a/vllm/third_party/flash_linear_attention/ops/fused_recurrent.py
++++ b/vllm/third_party/flash_linear_attention/ops/fused_recurrent.py
+@@ -8,6 +8,8 @@
+ # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
+ # ruff: noqa: E501
+ 
++import os
++
+ import torch
+ 
+ from vllm.platforms import current_platform
+@@ -480,6 +482,17 @@ def fused_recurrent_gated_delta_rule_packed_decode(
+         BV = 4
+     num_stages = 3
+     num_warps = 1
++    if K == V == 128 and getattr(current_platform, "is_maca", lambda: False)():
++        bv_override = int(
++            os.environ.get("VLLM_METAX_GDN_PACKED_DECODE_BV", "0")
++        )
++        stages_override = int(
++            os.environ.get("VLLM_METAX_GDN_PACKED_DECODE_STAGES", "0")
++        )
++        if bv_override > 0:
++            BV = bv_override
++        if stages_override > 0:
++            num_stages = stages_override
+ 
+     stride_mixed_qkv_tok = mixed_qkv.stride(0)
+     stride_a_tok = a.stride(0)
