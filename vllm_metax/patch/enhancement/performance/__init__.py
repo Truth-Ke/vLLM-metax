@@ -26,3 +26,6 @@ if mx_envs.VLLM_METAX_MOONCAKE_EARLY_READY:
 
 if mx_envs.VLLM_METAX_SOURCE_PACKED_MOE:
     from . import packed_moe_adapter  # noqa: F401
+
+if mx_envs.VLLM_METAX_ALLREDUCE_INPLACE:
+    from . import allreduce_inplace  # noqa: F401

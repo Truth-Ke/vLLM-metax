@@ -28,6 +28,13 @@ if TYPE_CHECKING:
     VLLM_METAX_SOURCE_PACKED_MOE: bool = False
     VLLM_METAX_NATIVE_MASKED_ACT: bool = False
     VLLM_METAX_MOONCAKE_EARLY_READY: bool = True
+    VLLM_METAX_QSA_BLOCK_N: int = 0
+    VLLM_METAX_QSA_TARGET_SPLITS: int = 0
+    VLLM_METAX_QSA_NUM_WARPS: int = 0
+    VLLM_METAX_QSA_NUM_STAGES: int = 0
+    VLLM_METAX_ALLREDUCE_INPLACE: bool = False
+    VLLM_METAX_QWEN4_HC_GLUE_BLOCK256: bool = False
+    VLLM_METAX_QWEN4_HC_GATE_BLOCK1024: bool = False
 
 environment_variables: dict[str, Callable[[], Any]] = {
     # ================== Installation Time Env Vars ==================
@@ -120,6 +127,34 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Use mcoplib's native fused activation/quant/pack kernel when available.
     "VLLM_METAX_NATIVE_MASKED_ACT": lambda: bool(
         int(os.environ.get("VLLM_METAX_NATIVE_MASKED_ACT", "0"))
+    ),
+    # Optional Qwen4 QSA sparse-attention tuning overrides. Zero keeps the
+    # device/shape-derived default. These are intended for controlled tuning
+    # and are not required in production.
+    "VLLM_METAX_QSA_BLOCK_N": lambda: int(
+        os.environ.get("VLLM_METAX_QSA_BLOCK_N", "0")
+    ),
+    "VLLM_METAX_QSA_TARGET_SPLITS": lambda: int(
+        os.environ.get("VLLM_METAX_QSA_TARGET_SPLITS", "0")
+    ),
+    "VLLM_METAX_QSA_NUM_WARPS": lambda: int(
+        os.environ.get("VLLM_METAX_QSA_NUM_WARPS", "0")
+    ),
+    "VLLM_METAX_QSA_NUM_STAGES": lambda: int(
+        os.environ.get("VLLM_METAX_QSA_NUM_STAGES", "0")
+    ),
+    # Experimental TP2 all-reduce that reuses the input buffer as the output.
+    # Zero keeps vLLM's out-of-place custom-op path.
+    "VLLM_METAX_ALLREDUCE_INPLACE": lambda: bool(
+        int(os.environ.get("VLLM_METAX_ALLREDUCE_INPLACE", "0"))
+    ),
+    # Experimental 256-element tiles for Qwen4 HC combine-norm and gate-mix.
+    "VLLM_METAX_QWEN4_HC_GLUE_BLOCK256": lambda: bool(
+        int(os.environ.get("VLLM_METAX_QWEN4_HC_GLUE_BLOCK256", "0"))
+    ),
+    # Experimental 1024-element tiles for Qwen4 HC gate-mix at larger N.
+    "VLLM_METAX_QWEN4_HC_GATE_BLOCK1024": lambda: bool(
+        int(os.environ.get("VLLM_METAX_QWEN4_HC_GATE_BLOCK1024", "0"))
     ),
     # Notify Mooncake P workers as soon as a request becomes ready to send,
     # without waiting for the next batch metadata.

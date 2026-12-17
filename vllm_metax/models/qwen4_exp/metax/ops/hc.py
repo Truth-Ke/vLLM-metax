@@ -8,6 +8,7 @@ import torch
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
+from vllm_metax import envs as mx_envs
 
 
 @triton.jit
@@ -170,7 +171,13 @@ def _hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Te
 
     HC_DIM = DIM // hc_count
     out = x.new_empty(N, HC_DIM)
-    BLOCK_SIZE = 512
+    BLOCK_SIZE = (
+        256
+        if mx_envs.VLLM_METAX_QWEN4_HC_GLUE_BLOCK256 and N <= 16
+        else 1024
+        if mx_envs.VLLM_METAX_QWEN4_HC_GATE_BLOCK1024 and N > 64
+        else 512
+    )
     _hc_gate_mix_kernel[(N, triton.cdiv(HC_DIM, BLOCK_SIZE))](
         x,
         gate,
@@ -182,6 +189,7 @@ def _hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Te
         hc_count,
         BLOCK_SIZE,
         launch_pdl=current_platform.is_arch_support_pdl(),
+        num_warps=4,
     )
     return out
 
@@ -401,7 +409,11 @@ def _hc_combine_norm(
 
     out = residual.new_empty(residual.shape)
     y = residual.new_empty(residual.shape)
-    BLOCK_SIZE = 512
+    BLOCK_SIZE = (
+        256
+        if mx_envs.VLLM_METAX_QWEN4_HC_GLUE_BLOCK256 and N <= 16
+        else 512
+    )
     _hc_combine_norm_kernel[(N * hc_count,)](
         block_output,
         residual,
@@ -420,6 +432,7 @@ def _hc_combine_norm(
         EPS=eps,
         BLOCK_SIZE=BLOCK_SIZE,
         launch_pdl=current_platform.is_arch_support_pdl(),
+        num_warps=4,
     )
     return out, y
 
